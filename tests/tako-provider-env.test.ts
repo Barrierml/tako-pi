@@ -52,7 +52,7 @@ test("provider registration uses TAKO_API_KEY and TAKO_BASE_URL, and writes no r
   };
   const stdout = execFileSync(process.execPath, [PROBE], { env, encoding: "utf8", timeout: 20000 });
   const { registered } = JSON.parse(stdout) as {
-    registered: { name: string; baseUrl: string; apiKeySha256: string | null; modelIds: string[] }[];
+    registered: { name: string; baseUrl: string; apiKeySha256: string | null; modelIds: string[]; models: { id: string; input: string[]; maxTokens: number }[] }[];
   };
 
   assert.equal(registered.length, 1);
@@ -60,7 +60,11 @@ test("provider registration uses TAKO_API_KEY and TAKO_BASE_URL, and writes no r
   assert.equal(registered[0].baseUrl, `${GATEWAY}/api`);
   assert.equal(registered[0].apiKeySha256, sha256(ENV_KEY), "registration must use the launch key");
   assert.notEqual(registered[0].apiKeySha256, sha256(FILE_KEY), "legacy key must not win");
-  assert.deepEqual(registered[0].modelIds, ["fixture-chat"]);
+  assert.deepEqual(registered[0].modelIds, ["fixture-chat", "local/qwen38-ablit"]);
+  assert.deepEqual(registered[0].models, [
+    { id: "fixture-chat", input: ["text"], maxTokens: 16384 },
+    { id: "local/qwen38-ablit", input: ["text", "image"], maxTokens: 32768 },
+  ]);
 
   assert.equal(readFileSync(configPath, "utf8"), before, "legacy config must not change");
   assert.ok(!stdout.includes(ENV_KEY), "key must not be logged");

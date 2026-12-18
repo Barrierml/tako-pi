@@ -40,7 +40,10 @@ type CodexModelDTO = {
   slug?: string;
   display_name?: string;
   context_window?: number | null;
+  max_output_tokens?: number | null;
   model_category?: string;
+  input_modalities?: string[] | null;
+  capability_tags?: string[] | null;
 };
 
 /** Per-account bucket. [] = the gateway answered with a complete empty list. */
@@ -51,14 +54,29 @@ function bucketKey(identity: TakoIdentity): string {
   return `${identity.gatewayBaseUrl}#claude#${identity.accountFingerprint}`;
 }
 
-function toChatModel(slug: string, name: string, contextWindow: number): ChatModel {
+function resolveInputModalities(raw: CodexModelDTO): ("text" | "image")[] {
+  const mods = Array.isArray(raw.input_modalities) ? raw.input_modalities : [];
+  const tags = Array.isArray(raw.capability_tags) ? raw.capability_tags : [];
+  const hasImage =
+    mods.some((m) => typeof m === "string" && m.toLowerCase() === "image") ||
+    tags.some((t) => typeof t === "string" && (t.toLowerCase() === "vision" || t.toLowerCase() === "chat.vision"));
+  return hasImage ? ["text", "image"] : ["text"];
+}
+
+function toChatModel(
+  slug: string,
+  name: string,
+  contextWindow: number,
+  input: ("text" | "image")[] = ["text"],
+  maxOutputTokens?: number | null,
+): ChatModel {
   return {
     id: slug,
     name,
     reasoning: false,
-    input: ["text"],
+    input,
     contextWindow: contextWindow > 0 ? contextWindow : DEFAULT_WINDOW,
-    maxTokens: 16384,
+    maxTokens: typeof maxOutputTokens === "number" && maxOutputTokens > 0 ? maxOutputTokens : 16384,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   };
 }
@@ -94,7 +112,15 @@ function fromCodex(models: CodexModelDTO[], fallback: Map<string, number>): Chat
     const category = raw.model_category || "chat";
     if (category !== "chat") continue;
     const reported = typeof raw.context_window === "number" ? raw.context_window : 0;
-    out.push(toChatModel(id, raw.display_name || id, fillWindow(id, reported, fallback)));
+    out.push(
+      toChatModel(
+        id,
+        raw.display_name || id,
+        fillWindow(id, reported, fallback),
+        resolveInputModalities(raw),
+        raw.max_output_tokens,
+      ),
+    );
   }
   out.sort((a, b) => a.id.localeCompare(b.id));
   return out;
