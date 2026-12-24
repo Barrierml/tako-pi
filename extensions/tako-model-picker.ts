@@ -16,6 +16,13 @@ import {
   type Focusable,
 } from "@earendil-works/pi-tui";
 import { getTakoIdentity } from "../lib/tako-auth.ts";
+import {
+  WINDOW_PRESETS,
+  parseWindowMode,
+  resolveEffectiveWindow,
+  resolveWindowModeForPick,
+  type WindowMode,
+} from "../lib/tako-window-prefs.ts";
 
 const PREFS_PATH = join(homedir(), ".pi", "agent", "tako-model-prefs.json");
 const ENTRY_TYPE = "tako-model-pick";
@@ -23,12 +30,11 @@ const PROVIDER = "tako";
 const THINKING_LEVELS = ["off", "low", "medium", "high"] as const;
 type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 
-const WINDOW_PRESETS = [128_000, 256_000, 500_000, 1_000_000] as const;
-
 type Prefs = {
   provider: string;
   modelId: string;
   contextWindow: number;
+  windowMode?: WindowMode;
   thinkingLevel: ThinkingLevel;
 };
 
@@ -94,6 +100,7 @@ function readPrefs(): Prefs | null {
       provider: typeof e.provider === "string" && e.provider ? e.provider : PROVIDER,
       modelId: e.modelId,
       contextWindow: Math.round(e.contextWindow),
+      windowMode: parseWindowMode(e.windowMode),
       thinkingLevel,
     };
   } catch {
@@ -121,6 +128,7 @@ function writePrefs(prefs: Prefs): void {
       provider: prefs.provider,
       modelId: prefs.modelId,
       contextWindow: prefs.contextWindow,
+      ...(prefs.windowMode ? { windowMode: prefs.windowMode } : {}),
       thinkingLevel: prefs.thinkingLevel,
     };
     writeFileSync(PREFS_PATH, JSON.stringify({ version: 2, byIdentity }, null, 2) + "\n", { mode: 0o600 });
@@ -325,10 +333,15 @@ export default function (pi: ExtensionAPI) {
     contextWindow: number,
     thinkingLevel: ThinkingLevel,
     notify: boolean,
+    explicitMode?: WindowMode,
   ): Promise<boolean> {
     applying = true;
     try {
-      const next = cloneWithPick(base, contextWindow, thinkingLevel);
+      const catalog = ctx.modelRegistry.find(base.provider, base.id) ?? base;
+      const cap = catalogWindow(catalog);
+      const windowMode = explicitMode ?? resolveWindowModeForPick(contextWindow, cap);
+      const effectiveWindow = windowMode === "catalog" ? cap : Math.min(contextWindow, cap);
+      const next = cloneWithPick(catalog, effectiveWindow, thinkingLevel);
       const ok = await pi.setModel(next);
       if (!ok) {
         ctx.ui.notify(`No API key for ${base.provider}/${base.id}`, "error");
@@ -338,17 +351,19 @@ export default function (pi: ExtensionAPI) {
       writePrefs({
         provider: base.provider,
         modelId: base.id,
-        contextWindow,
+        contextWindow: effectiveWindow,
+        windowMode,
         thinkingLevel,
       });
       pi.appendEntry(ENTRY_TYPE, {
         provider: base.provider,
         modelId: base.id,
-        contextWindow,
+        contextWindow: effectiveWindow,
+        windowMode,
         thinkingLevel,
       });
       if (notify) {
-        ctx.ui.notify(`${base.id} · ${formatK(contextWindow)} · ${thinkingLevel}`, "info");
+        ctx.ui.notify(`${base.id} · ${formatK(effectiveWindow)} · ${thinkingLevel}`, "info");
       }
       return true;
     } catch (err) {
@@ -362,11 +377,13 @@ export default function (pi: ExtensionAPI) {
 
   async function tuneModel(ctx: ExtensionContext, model: Model<any>): Promise<void> {
     if (!ctx.hasUI) return;
-    const currentWindow = ctx.model?.id === model.id ? catalogWindow(ctx.model) : catalogWindow(model);
+    const catalog = ctx.modelRegistry.find(model.provider, model.id) ?? model;
+    const currentWindow = ctx.model?.id === model.id ? catalogWindow(ctx.model) : catalogWindow(catalog);
     const currentEffort = clampThinking(pi.getThinkingLevel());
-    const picked = await showTuneList(ctx, model, currentWindow, currentEffort);
+    const picked = await showTuneList(ctx, catalog, currentWindow, currentEffort);
     if (!picked) return;
-    await applyPick(ctx, model, picked.contextWindow, picked.thinkingLevel, true);
+    const mode = resolveWindowModeForPick(picked.contextWindow, catalogWindow(catalog));
+    await applyPick(ctx, catalog, picked.contextWindow, picked.thinkingLevel, true, mode);
   }
 
   function restoreFromSession(ctx: ExtensionContext): Prefs | null {
@@ -380,6 +397,7 @@ export default function (pi: ExtensionAPI) {
             provider: e.data.provider || PROVIDER,
             modelId: e.data.modelId,
             contextWindow: e.data.contextWindow,
+            windowMode: parseWindowMode(e.data.windowMode),
             thinkingLevel,
           };
         }
@@ -425,7 +443,18 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.notify("No model selected", "error");
         return;
       }
-      await applyPick(ctx, ctx.model, catalogWindow(ctx.model), effort, true);
+      const catalog = ctx.modelRegistry.find(ctx.model.provider, ctx.model.id) ?? ctx.model;
+      const cap = catalogWindow(catalog);
+      const saved = restoreFromSession(ctx) ?? readPrefs();
+      const sameSaved =
+        saved && saved.provider === ctx.model.provider && saved.modelId === ctx.model.id ? saved : null;
+      const resolved = sameSaved
+        ? resolveEffectiveWindow(sameSaved, cap)
+        : {
+            contextWindow: Math.min(catalogWindow(ctx.model), cap),
+            windowMode: resolveWindowModeForPick(catalogWindow(ctx.model), cap),
+          };
+      await applyPick(ctx, catalog, resolved.contextWindow, effort, true, resolved.windowMode);
     },
   });
 
@@ -433,16 +462,15 @@ export default function (pi: ExtensionAPI) {
     if (applying) return;
     if (event.source !== "set") return;
     // Compaction / provider refresh can replace a user-shrunk clone with the
-    // catalog cap. Put the saved window back instead of popping the tuner.
+    // catalog cap. Restore custom shrinks, or auto-upgrade stale catalog snapshots.
     const saved = restoreFromSession(ctx) ?? readPrefs();
-    if (
-      saved &&
-      event.model.provider === saved.provider &&
-      event.model.id === saved.modelId &&
-      event.model.contextWindow !== saved.contextWindow
-    ) {
-      await applyPick(ctx, event.model, saved.contextWindow, saved.thinkingLevel, false);
-      return;
+    if (saved && event.model.provider === saved.provider && event.model.id === saved.modelId) {
+      const catalog = ctx.modelRegistry.find(saved.provider, saved.modelId) ?? event.model;
+      const resolved = resolveEffectiveWindow(saved, catalogWindow(catalog));
+      if (event.model.contextWindow !== resolved.contextWindow || resolved.migrated) {
+        await applyPick(ctx, catalog, resolved.contextWindow, saved.thinkingLevel, false, resolved.windowMode);
+        return;
+      }
     }
     if (!ctx.hasUI) return;
     await tuneModel(ctx, event.model);
@@ -453,10 +481,13 @@ export default function (pi: ExtensionAPI) {
     if (!saved) return;
     const current = ctx.model;
     if (!current || current.provider !== saved.provider || current.id !== saved.modelId) return;
-    const already =
-      current.contextWindow === saved.contextWindow && clampThinking(pi.getThinkingLevel()) === saved.thinkingLevel;
-    if (already && (saved.thinkingLevel === "off" || current.reasoning)) return;
     const catalog = ctx.modelRegistry.find(saved.provider, saved.modelId) ?? current;
-    await applyPick(ctx, catalog, saved.contextWindow, saved.thinkingLevel, false);
+    const resolved = resolveEffectiveWindow(saved, catalogWindow(catalog));
+    const already =
+      current.contextWindow === resolved.contextWindow &&
+      clampThinking(pi.getThinkingLevel()) === saved.thinkingLevel &&
+      !resolved.migrated;
+    if (already && (saved.thinkingLevel === "off" || current.reasoning)) return;
+    await applyPick(ctx, catalog, resolved.contextWindow, saved.thinkingLevel, false, resolved.windowMode);
   });
 }
